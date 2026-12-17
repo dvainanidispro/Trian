@@ -7,7 +7,7 @@
 // require('dotenv').config();
 const axios                     = require('axios');
 let { uniqueOf, treeOf }        = require('./utilities.js');
-let { sendErrorLoadingEmail }   = require('./notifications.js');
+const { setTimeout: delay }     = require('node:timers/promises');
 
 
 
@@ -76,232 +76,213 @@ let DataForCustomers = {
 /////////////////////////////////         GET DATA FROM SOFTONE        //////////////////////////////////
 
 
-/**
- * 
- * @param {string} sqlName the name of the query to run
- * @param {boolean} pagination set true to only fetch 100 records
- * @returns {PromiseLike<object>}
- */
-SoftOne.fetch = async (sqlName,pagination=false) => {
-    
-    try{
-        const response = await axios.get(process.env.SOFTONEURL, {
-            data: {
-                service: "SqlData",
-                clientID: clientID,
-                appId: appId,
-                SqlName: sqlName,
-                page: pagination==true ? 1 : 0,
-                rowofpage: pagination==true ? 100 : 9999999,
-            },
-            responseType: 'arraybuffer',
-            // responseEncoding: 'binary',
-        });
-        // console.log(response);
 
-        // Μετατρέπουμε τα αλαμπουρνέζικα σε unicode
-        // https://stackoverflow.com/questions/72446286/nodejs-decode-http-response-data-of-windows-1253-format
-        const decoder = new TextDecoder('ISO-8859-7');
-        let decodedResponse = decoder.decode(response.data)
-        return JSON.parse(decodedResponse);   // this is an object now
+/** Λήψη δεδομένων για την ανανέωση και τις διαδρομές /show. */
+SoftOne.fetch = async (sqlName, pagination=false) => {
+    const response = await axios.get(process.env.SOFTONEURL, {
+        data: {
+            service: "SqlData",
+            clientID,
+            appId,
+            SqlName: sqlName,
+            page: pagination ? 1 : 0,
+            rowofpage: pagination ? 100 : 9999999,
+        },
+        responseType: 'arraybuffer',
+        timeout: 90000,
+        validateStatus: () => true,   // Το SoftOne μπορεί να επιστρέψει JSON σφάλματος και σε αποτυχία HTTP.
+    });
 
-    }catch(error){
-        // console.log(error);
+    // Μετατρέπουμε τα αλαμπουρνέζικα σε unicode
+    // Το SoftOne το 2026 δίνει: Content-Type: application/json; charset=windows-1253  -  Αν μελλοντικά δώσει UTF-8, θα το ανιχνεύουμε αυτόματα.
+    const encoding = /charset=utf-8/i.test(response.headers['content-type']) ? 'utf-8' : 'windows-1253';
+    const decoded = new TextDecoder(encoding).decode(response.data);
+    let result;
+    try {
+        result = JSON.parse(decoded);
+    } catch {
+        throw new Error(`HTTP ${response.status} — Η απάντηση του SoftOne δεν είναι έγκυρο JSON.`);
     }
-};
 
-/** Function to fetch the new customers list from SoftOne */
-SoftOne.customers = async function() {
-    let response = await SoftOne.fetch('CustomerData',false);
-    // console.log(response);
-    try{
-        let customers = response['rows'];
-        Data.customers = customers;
-        let count = response['totalcount'];
-        console.log(`Ήρθαν ${count} πελάτες`);
-        Data.customerEmails = customers.map(customer => customer['email']).filter(email => email!="null" && email.includes("@"));
-        // console.log(`Έγκυρα e-mail πελατών: ${Data.customerEmails.length} `);
-    }catch(error){
-        console.error("Error loading customers from SoftOne");
-        sendErrorLoadingEmail();
+    if (response.status < 200 || response.status >= 300 || result?.success !== true || !Array.isArray(result.rows)) {
+        // Καταγράφουμε την απάντηση σφάλματος χωρίς εγγραφές πελατών ή προϊόντων.
+        const details = Array.isArray(result) ? { rows: result.length }
+            : Array.isArray(result?.rows) ? { ...result, rows: result.rows.length } : result;
+        throw new Error(`HTTP ${response.status} — ${JSON.stringify(details)}`);
     }
+    return result;
 };
 
 
+/** Οι πελάτες είναι πάντα η πρώτη κλήση και λειτουργούν ως έλεγχος επικοινωνίας. */
+SoftOne.refresh = async function() {
+    const collections = [
+        // [Όνομα ερωτήματος SoftOne, ονομασία για τα logs, συνάρτηση επεξεργασίας, επιτρέπεται κενή λίστα]
+        ['CustomerData', 'πελάτες', prepareCustomers, false],
+        ['ItemsData1', 'σκελετοί', prepareFrames, false],
+        ['ItemsData2', 'φακοί', prepareLens, false],
+        ['ColorsInfo', 'χρώματα', prepareColors, true],
+        ['ServicesData', 'υπηρεσίες', prepareServices, true],
+    ];
+    const next = { data: {}, publicData: {}, dataForCustomers: {} };
 
-
-/** Function to fetch the new frames list from SoftOne */
-SoftOne.frames = async function(){
-    let response = await SoftOne.fetch('ItemsData1',false);
-    try{
-        let frames = response['rows'];
-        Data.frames = frames;
-        let count = response['totalcount'];
-        console.log(`Ήρθαν ${count} σκελετοί`);
-
-        PublicData.frames = frames.map(frame => {
-            return {
-                "Κωδικός": frame['Κωδικός'],
-                "Περιγραφή": frame['Περιγραφή'],
-                "Κατασκευαστής": frame['Κατασκευαστής'],
-                "Μάρκα": frame['Μάρκα'],
-                "Χρώμα": frame['Χρώμα'],
-                "Μοντέλο": frame['Μοντέλο'],
-                "Παράδοση": frame['Παράδοση'],
+    for (const [sqlName, label, prepare, allowEmpty] of collections) {
+        await delay(1000);
+        try {
+            const { rows } = await SoftOne.fetch(sqlName);
+            if ((!allowEmpty && !rows.length) || rows.some(row => !row || typeof row !== 'object' || Array.isArray(row))) {
+                throw new Error("Κενή ή μη έγκυρη λίστα εγγραφών.");
             }
-        });
-        DataForCustomers.frames = frames.map(frame => {
-            return {
-                "Κωδικός": frame['Κωδικός'],
-                "Περιγραφή": frame['Περιγραφή'],
-                "Κατασκευαστής": frame['Κατασκευαστής'],
-                "Μάρκα": frame['Μάρκα'],
-                "Χρώμα": frame['Χρώμα'],
-                "Μοντέλο": frame['Μοντέλο'],
-                "Παράδοση": frame['Παράδοση'],
-                "Τιμή": frame['Χονδρικής'],
-                "Υπόλοιπο": frame['Υπόλοιπο'],
-            }
-        });
-
-        PublicData.uniqueOfFrames = uniqueOf(PublicData.frames,["Κατασκευαστής","Μάρκα","Χρώμα","Μοντέλο"]);
-    }catch(error){
-        console.error("Error loading frames from SoftOne");
+            console.log(`Ήρθαν ${rows.length} ${label}`);
+            prepare(rows, next);
+        } catch (error) {
+            const reason = axios.isAxiosError(error) && !error.response
+                ? `Το SoftOne δεν απάντησε. ${error.message}`
+                : error.message;
+            throw new Error(`${sqlName} (${label}) — ${reason}`);
+        }
     }
+
+    // Τα routes κρατούν αναφορές στα τρία αντικείμενα. Τα ενημερώνουμε μαζί, χωρίς ενδιάμεσο await.
+    Object.assign(Data, next.data);
+    Object.assign(PublicData, next.publicData);
+    Object.assign(DataForCustomers, next.dataForCustomers);
 };
 
 
-/** Function to fetch the new lens list from SoftOne */
-SoftOne.lens = async function(){
-    let response = await SoftOne.fetch('ItemsData2',false);
-    try{
-        let lens = response['rows'];
-        Data.lens = lens;
-        let count = response['totalcount'];
-        console.log(`Ήρθαν ${count} φακοί`);
-        // console.log('totalcount:', response.totalcount);  //TODO: Remove this debug log
-        // console.log('rows.length:', response.rows.length);  //TODO: Remove this debug log
 
-        PublicData.lens = lens.map(len => {
-            return {
-                "Κωδικός": len['Κωδικός'],
-                "Περιγραφή": len['Περιγραφή'],
-                "Κατασκευαστής": len['Κατασκευαστής'],
-                "Σφαίρωμα": len['Σφαίρωμα'],
-                "Κύλινδρος": len['Κύλινδρος'],
-                "Σφαίρωμα2": len['Σφαίρωμα2'],
-                "Κύλινδρος2": len['Κύλινδρος2'],
-                "Διάθλ": len['ΔείκτηςΔιάθλ'],
-                "Επίστρωση": len['Επίστρωση'],
-                "Υλικό": len['Υλικό'],
-                "Διάμετρος": len['Διάμετρος'],
-                "Παράδοση": len['Παράδοση'],
-                "ΤιμΚατ": len['ΤιμολογιακήΚατηγορία'],
-                "Χρώμα": len['Χρώμα'],
-                "ΒάσηΚαμπυλότητας": len['ΒάσηΚαμπυλότητας'] ?? '',       // Δεν υπάρχει πάντα. 
-            };
-        });
-        DataForCustomers.lens = lens.map(len => {
-            return {
-                "Κωδικός": len['Κωδικός'],
-                "Περιγραφή": len['Περιγραφή'],
-                "Κατασκευαστής": len['Κατασκευαστής'],
-                "Σφαίρωμα": len['Σφαίρωμα'],
-                "Κύλινδρος": len['Κύλινδρος'],
-                "Σφαίρωμα2": len['Σφαίρωμα2'],
-                "Κύλινδρος2": len['Κύλινδρος2'],
-                "Διάθλ": len['ΔείκτηςΔιάθλ'],
-                "Επίστρωση": len['Επίστρωση'],
-                "Υλικό": len['Υλικό'],
-                "Διάμετρος": len['Διάμετρος'],
-                "Παράδοση": len['Παράδοση'],
-                "ΤιμΚατ": len['ΤιμολογιακήΚατηγορία'],
-                "Χρώμα": len['Χρώμα'],
-                "ΒάσηΚαμπυλότητας": len['ΒάσηΚαμπυλότητας'] ?? '',      // Δεν υπάρχει πάντα. 
-                "Τιμή": len['Χονδρικής'],
-                "Υπόλοιπο": len['Υπόλοιπο'],
-            };
-        });
+function prepareCustomers(customers, { data }) {
+    data.customers = customers;
+    data.customerEmails = customers.map(customer => customer.email).filter(email => email?.includes("@"));
+}
 
-        PublicData.lensTokai = PublicData.lens.filter(lens => lens['Κατασκευαστής']=="TOKAI");
-        PublicData.lensTrian = PublicData.lens.filter(lens => lens['Κατασκευαστής']=="TRIAN" && lens['Σφαίρωμα']!==planoIdentifier);
-        PublicData.lensTrianPlano = PublicData.lens.filter(lens => lens['Κατασκευαστής']=="TRIAN" && lens['Σφαίρωμα']===planoIdentifier);
-        DataForCustomers.lensTokai = DataForCustomers.lens.filter(lens => lens['Κατασκευαστής']=="TOKAI");
-        DataForCustomers.lensTrian = DataForCustomers.lens.filter(lens => lens['Κατασκευαστής']=="TRIAN" && lens['Σφαίρωμα']!==planoIdentifier);
-        DataForCustomers.lensTrianPlano = DataForCustomers.lens.filter(lens => lens['Κατασκευαστής']=="TRIAN" && lens['Σφαίρωμα']===planoIdentifier);
+function prepareFrames(frames, { data, publicData, dataForCustomers }) {
+    data.frames = frames;
+    publicData.frames = frames.map(frame => {
+        return {
+            "Κωδικός": frame['Κωδικός'],
+            "Περιγραφή": frame['Περιγραφή'],
+            "Κατασκευαστής": frame['Κατασκευαστής'],
+            "Μάρκα": frame['Μάρκα'],
+            "Χρώμα": frame['Χρώμα'],
+            "Μοντέλο": frame['Μοντέλο'],
+            "Παράδοση": frame['Παράδοση'],
+        }
+    });
+    dataForCustomers.frames = frames.map(frame => {
+        return {
+            "Κωδικός": frame['Κωδικός'],
+            "Περιγραφή": frame['Περιγραφή'],
+            "Κατασκευαστής": frame['Κατασκευαστής'],
+            "Μάρκα": frame['Μάρκα'],
+            "Χρώμα": frame['Χρώμα'],
+            "Μοντέλο": frame['Μοντέλο'],
+            "Παράδοση": frame['Παράδοση'],
+            "Τιμή": frame['Χονδρικής'],
+            "Υπόλοιπο": frame['Υπόλοιπο'],
+        }
+    });
 
-        let lensAttributes = ['Κατασκευαστής','Σφαίρωμα','Κύλινδρος','Διάθλ','Επίστρωση','Υλικό','Διάμετρος'];
-        PublicData.uniqueOfLens = uniqueOf(PublicData.lens,lensAttributes);
-        
-        lensAttributes = lensAttributes.filter(attribute => attribute!='Κατασκευαστής');
-        PublicData.uniqueOfLensTokai = uniqueOf(PublicData.lensTokai,lensAttributes);
-        PublicData.uniqueOfLensTrian = uniqueOf(PublicData.lensTrian,lensAttributes);
-        PublicData.uniqueOfLensTrianPlano = uniqueOf(PublicData.lensTrianPlano,lensAttributes);
-        
-        console.log([
-            `Φακοί Trian: ${Object.keys(PublicData.lensTrian).length}`,
-            `Φακοί Trian Plano: ${Object.keys(PublicData.lensTrianPlano).length}`,
-            `Φακοί Tokai: ${Object.keys(PublicData.lensTokai).length}`
-        ].join(', '));
+    publicData.uniqueOfFrames = uniqueOf(publicData.frames,["Κατασκευαστής","Μάρκα","Χρώμα","Μοντέλο"]);
+}
 
-        PublicData.treeOfLensTrian = treeOf(PublicData.lensTrian,["Σφαίρωμα","Κύλινδρος"]);
-        PublicData.treeOfLensTokai = treeOf(PublicData.lensTokai,["Σφαίρωμα","Κύλινδρος"]);
-        PublicData.treeOfLensTrianAlt = treeOf(PublicData.lensTrian,["Σφαίρωμα2","Κύλινδρος2"]);
-        PublicData.treeOfLensTokaiAlt = treeOf(PublicData.lensTokai,["Σφαίρωμα2","Κύλινδρος2"]);
-        console.log("Επιτυχής δημιουργία trees");
+function prepareLens(lens, { data, publicData, dataForCustomers }) {
+    data.lens = lens;
+    publicData.lens = lens.map(len => {
+        return {
+            "Κωδικός": len['Κωδικός'],
+            "Περιγραφή": len['Περιγραφή'],
+            "Κατασκευαστής": len['Κατασκευαστής'],
+            "Σφαίρωμα": len['Σφαίρωμα'],
+            "Κύλινδρος": len['Κύλινδρος'],
+            "Σφαίρωμα2": len['Σφαίρωμα2'],
+            "Κύλινδρος2": len['Κύλινδρος2'],
+            "Διάθλ": len['ΔείκτηςΔιάθλ'],
+            "Επίστρωση": len['Επίστρωση'],
+            "Υλικό": len['Υλικό'],
+            "Διάμετρος": len['Διάμετρος'],
+            "Παράδοση": len['Παράδοση'],
+            "ΤιμΚατ": len['ΤιμολογιακήΚατηγορία'],
+            "Χρώμα": len['Χρώμα'],
+            "ΒάσηΚαμπυλότητας": len['ΒάσηΚαμπυλότητας'] ?? '',       // Δεν υπάρχει πάντα.
+        };
+    });
+    dataForCustomers.lens = lens.map(len => {
+        return {
+            "Κωδικός": len['Κωδικός'],
+            "Περιγραφή": len['Περιγραφή'],
+            "Κατασκευαστής": len['Κατασκευαστής'],
+            "Σφαίρωμα": len['Σφαίρωμα'],
+            "Κύλινδρος": len['Κύλινδρος'],
+            "Σφαίρωμα2": len['Σφαίρωμα2'],
+            "Κύλινδρος2": len['Κύλινδρος2'],
+            "Διάθλ": len['ΔείκτηςΔιάθλ'],
+            "Επίστρωση": len['Επίστρωση'],
+            "Υλικό": len['Υλικό'],
+            "Διάμετρος": len['Διάμετρος'],
+            "Παράδοση": len['Παράδοση'],
+            "ΤιμΚατ": len['ΤιμολογιακήΚατηγορία'],
+            "Χρώμα": len['Χρώμα'],
+            "ΒάσηΚαμπυλότητας": len['ΒάσηΚαμπυλότητας'] ?? '',      // Δεν υπάρχει πάντα.
+            "Τιμή": len['Χονδρικής'],
+            "Υπόλοιπο": len['Υπόλοιπο'],
+        };
+    });
 
-    }catch(error){
-        console.error("Error loading lens from SoftOne");
-    }
-};
+    publicData.lensTokai = publicData.lens.filter(lens => lens['Κατασκευαστής']=="TOKAI");
+    publicData.lensTrian = publicData.lens.filter(lens => lens['Κατασκευαστής']=="TRIAN" && lens['Σφαίρωμα']!==planoIdentifier);
+    publicData.lensTrianPlano = publicData.lens.filter(lens => lens['Κατασκευαστής']=="TRIAN" && lens['Σφαίρωμα']===planoIdentifier);
+    dataForCustomers.lensTokai = dataForCustomers.lens.filter(lens => lens['Κατασκευαστής']=="TOKAI");
+    dataForCustomers.lensTrian = dataForCustomers.lens.filter(lens => lens['Κατασκευαστής']=="TRIAN" && lens['Σφαίρωμα']!==planoIdentifier);
+    dataForCustomers.lensTrianPlano = dataForCustomers.lens.filter(lens => lens['Κατασκευαστής']=="TRIAN" && lens['Σφαίρωμα']===planoIdentifier);
 
+    let lensAttributes = ['Κατασκευαστής','Σφαίρωμα','Κύλινδρος','Διάθλ','Επίστρωση','Υλικό','Διάμετρος'];
+    publicData.uniqueOfLens = uniqueOf(publicData.lens,lensAttributes);
 
-/** Function to fetch the colors information from SoftOne */
-SoftOne.colors = async function(){
-    let response = await SoftOne.fetch('ColorsInfo',false);
-    try{
-        let colors = response['rows'];
-        let count = response['totalcount'];
-        console.log(`Ήρθαν ${count} χρώματα`);
-        colors = colors.map(color => {
-            const darknessIds = color['Σκουρότητες']?.trim()
-                ? color['Σκουρότητες'].split(',').map(id => id.trim())
-                : [];
-            const darknesses = color['Σκουρότητες info'] ? JSON.parse(color['Σκουρότητες info']) : [];
+    lensAttributes = lensAttributes.filter(attribute => attribute!='Κατασκευαστής');
+    publicData.uniqueOfLensTokai = uniqueOf(publicData.lensTokai,lensAttributes);
+    publicData.uniqueOfLensTrian = uniqueOf(publicData.lensTrian,lensAttributes);
+    publicData.uniqueOfLensTrianPlano = uniqueOf(publicData.lensTrianPlano,lensAttributes);
 
-            return {
-                "id": color['Χρώμα'],
-                "name": color['Χρώμα Ονομασία'],
-                "darknesses": darknesses.map((darkness, index) => ({
-                    "id": darknessIds[index],
-                    "code": darkness['Σκουρότητα'],
-                    "name": darkness['Σκουρότητα Ονομασία'],
-                })),
-            };
-        });
+    console.log([
+        `Φακοί Trian: ${Object.keys(publicData.lensTrian).length}`,
+        `Φακοί Trian Plano: ${Object.keys(publicData.lensTrianPlano).length}`,
+        `Φακοί Tokai: ${Object.keys(publicData.lensTokai).length}`
+    ].join(', '));
 
-        Data.colors = colors;
-        PublicData.colors = colors;
-    }catch(error){
-        console.error("Error loading colors from SoftOne", error);
-    }
-};
+    publicData.treeOfLensTrian = treeOf(publicData.lensTrian,["Σφαίρωμα","Κύλινδρος"]);
+    publicData.treeOfLensTokai = treeOf(publicData.lensTokai,["Σφαίρωμα","Κύλινδρος"]);
+    publicData.treeOfLensTrianAlt = treeOf(publicData.lensTrian,["Σφαίρωμα2","Κύλινδρος2"]);
+    publicData.treeOfLensTokaiAlt = treeOf(publicData.lensTokai,["Σφαίρωμα2","Κύλινδρος2"]);
+    console.log("Επιτυχής δημιουργία trees");
+}
 
+function prepareColors(rows, { data, publicData }) {
+    const colors = rows.map(color => {
+        const darknessIds = color['Σκουρότητες']?.trim()
+            ? color['Σκουρότητες'].split(',').map(id => id.trim())
+            : [];
+        const darknesses = color['Σκουρότητες info'] ? JSON.parse(color['Σκουρότητες info']) : [];
 
-/** Function to fetch the services list from SoftOne */
-SoftOne.services = async function(){
-    let response = await SoftOne.fetch('ServicesData',false);
-    try{
-        let services = response['rows'];
-        Data.services = services;
-        PublicData.services = services;
-        let count = response['totalcount'];
-        console.log(`Ήρθαν ${count} υπηρεσίες`);
-    }catch(error){
-        console.error("Error loading services from SoftOne");
-    }
-};
+        return {
+            "id": color['Χρώμα'],
+            "name": color['Χρώμα Ονομασία'],
+            "darknesses": darknesses.map((darkness, index) => ({
+                "id": darknessIds[index],
+                "code": darkness['Σκουρότητα'],
+                "name": darkness['Σκουρότητα Ονομασία'],
+            })),
+        };
+    });
 
+    data.colors = colors;
+    publicData.colors = colors;
+}
+
+function prepareServices(services, { data, publicData }) {
+    data.services = services;
+    publicData.services = services;
+}
 
 
 

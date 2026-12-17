@@ -36,6 +36,7 @@ require('./controllers/orderQueue.js');
 
 // SoftOneData
 let {SoftOne, Data, getCustomer} = require('./controllers/SoftOne.js');
+const {sendErrorLoadingEmail} = require('./controllers/notifications.js');
 
 // Middleware
 let {validateSystemToken, validate} = require('./controllers/validate.js');
@@ -51,14 +52,6 @@ let updatingNow = false;    // to prevent multiple simultaneous updates from Sof
 /** When this gets true, the service is ready for use */
 let dataOK = false;
 
-let delay = async function(sec) {
-    return new Promise((resolve,reject) => {
-        setTimeout(() => {
-            resolve();
-        },sec*1000);
-    });
-} 
-
 // let trian.gr use the API
 server.use(cors({
     origin: 'https://trian.gr',
@@ -71,34 +64,23 @@ server.use(cors({
 
 
 
-//** Fetch Customers, Frames, Lens, Colors and Services sequentially */
+/** Κοινή διαδικασία για εκκίνηση, περιοδική και χειροκίνητη ανανέωση. */
 let fetchEverythingFromSoftOne = async function(once=false) {
     if (updatingNow) {return} 
     updatingNow = true;    // prevent multiple simultaneous updates from SoftOne
-    const separationSeconds = 1;
     try {
-
-        const dataCollections = ['customers', 'frames', 'lens', 'colors', 'services'];
-        
-        await delay(separationSeconds);
         console.log("Έναρξη λήψης πελατών και προϊόντων από το SoftOne");
-
-        // const requests = [SoftOne.customers, SoftOne.frames, SoftOne.lens, 'κλπ'];
-        const requests = dataCollections.map(collection => SoftOne[collection]);
-
-        // forEach can't await
-        for (const request of requests) {
-            await request();
-            await delay(separationSeconds);
-        }
-
-        // Data is OK, if we have data from this or previous fetch (every collection is non empty)
-        dataOK = dataCollections.every(collection => Data[collection]?.length);
+        await SoftOne.refresh();
+        dataOK = true;
+        console.log(`\x1b[32m Η υπηρεσία είναι έτοιμη! \x1b[0m`);
+    } catch (error) {
+        console.error("Η ενημέρωση από το SoftOne απέτυχε: ", error.message);
         if (dataOK) {
-            console.log(`\x1b[32m Η υπηρεσία είναι έτοιμη! \x1b[0m`);
+            console.log("Διατηρούνται τα δεδομένα της προηγούμενης επιτυχούς ενημέρωσης.");
         } else {
-            console.error(`\x1b[31m Η υπηρεσία δεν είναι έτοιμη. To deployment απέτυχε! \x1b[0m`);
+            console.error(`\x1b[31m Η υπηρεσία δεν είναι έτοιμη. Αποτυχία ενημέρωσης! \x1b[0m`);
         }
+        sendErrorLoadingEmail();
     } finally {
         updatingNow = false;
     }
