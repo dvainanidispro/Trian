@@ -1,6 +1,8 @@
 'use strict';
 
 
+console.log('Initializing API server...');
+console.log('Node.js version: ' + process.version);
 
 
 ///////////////////////////////////         DEPENDENCIES         /////////////////////////////////////
@@ -11,6 +13,9 @@ require('dotenv').config();
 const express = require('express');
 const server = express();
 var cors = require('cors');
+const Security = require('./controllers/security.js');
+
+server.use(Security);
 
 // Status monitor
 // let statusMonitor = require('./controllers/status.js');
@@ -51,14 +56,6 @@ let refreshIntervalInHours = process.env.REFRESHINTERVAL??24;   // in hours
 let updatingNow = false;    // to prevent multiple simultaneous updates from SoftOne
 /** When this gets true, the service is ready for use */
 let dataOK = false;
-
-// let trian.gr use the API
-server.use(cors({
-    origin: 'https://trian.gr',
-}));
-
-
-
 
 ////////////////////////          INITIALIZE SOFTONE DATA COLLECTION            //////////////////////////
 
